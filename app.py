@@ -4,7 +4,6 @@ import matplotlib.pyplot as plt
 from matplotlib.figure import Figure
 import matplotlib.patches as patches
 import matplotlib.cm as cm
-import time
 
 # 網頁基本設定
 st.set_page_config(
@@ -59,7 +58,7 @@ class WaferSoftBakeModel:
         Ad = 1.2e11
         Ed = 1.05e5
 
-        nt = int(total_time_s / dt)
+        nt = int(round(total_time_s / dt))
         T_hist, C_hist, PAG_hist, Err_hist = [], [], [], []
         T_center_hist, T_edge_hist = [], []
         M_rk4_mean_hist, M_exact_mean_hist = [], []
@@ -117,7 +116,7 @@ class WaferSoftBakeModel:
                 D_hist, rate_C_hist, kd_hist, rate_M_hist)
 
     def simulate(self, set_temp_c=105.0, total_time_s=45.0, dt=0.5):
-        nt = int(total_time_s / dt)
+        nt = int(round(total_time_s / dt))
         times = np.linspace(0, total_time_s, nt + 1)
 
         (T2_hist, C2_hist, PAG_hist, Err_hist,
@@ -136,11 +135,10 @@ class WaferSoftBakeModel:
                 PAG_hist, Err_hist, T_c_hist, T_e_hist, M_rk4_hist, M_ex_hist,
                 D_hist, rate_C_hist, kd_hist, rate_M_hist)
 
-# 使用快取避免每次拉滑桿都重複計算
 @st.cache_data
-def run_cached_sim(T_set, t_total):
+def run_cached_sim(T_set, t_total, dt):
     model = WaferSoftBakeModel(N_2d=35, N_3d=11, wafer_radius_mm=150.0, h0_nm=500.0, c0_pct=75.0)
-    return model, model.simulate(T_set, t_total, dt=0.5)
+    return model, model.simulate(T_set, t_total, dt=dt)
 
 # ================= 側邊欄控制面板 =================
 st.sidebar.title("製程參數與數值模型")
@@ -159,9 +157,16 @@ st.sidebar.divider()
 
 T_set = st.sidebar.slider("加熱板設定溫度 (°C)", min_value=90.0, max_value=160.0, value=105.0, step=1.0)
 t_total = st.sidebar.slider("軟烤總時間 (秒)", min_value=30, max_value=60, value=45, step=1)
+dt = st.sidebar.select_slider(
+    "時間步長 dt (秒)",
+    options=[0.1, 0.2, 0.5, 1.0],
+    value=0.5,
+    help="步長越小，RK4 與歐拉法精度越高，但總計算步數會增加。"
+)
+st.sidebar.caption(f"目前總迭代步數：{int(round(t_total / dt))} 步")
 
 # 執行物理模擬
-model, sim_data = run_cached_sim(T_set, t_total)
+model, sim_data = run_cached_sim(T_set, t_total, dt)
 (times, T2_hist, C2_hist, T3_hist, C3_hist,
  PAG_hist, Err_hist, T_c_hist, T_e_hist,
  M_rk4_hist, M_ex_hist,
@@ -192,7 +197,7 @@ def plot_main_6panel(idx):
     c_avg = np.nanmean(C2)
     h_now = model.h0_nm * (0.25 + (c_avg / 100.0))
 
-    fig = Figure(figsize=(14, 8.2))
+    fig = Figure(figsize=(12.5, 7.3), dpi=90)
     ax_T2d = fig.add_subplot(2, 3, 1)
     ax_T3d = fig.add_subplot(2, 3, 2, projection='3d')
     ax_Euler = fig.add_subplot(2, 3, 3)
@@ -226,7 +231,7 @@ def plot_main_6panel(idx):
     ax_Euler.plot(times[:idx+1], T_c_hist[:idx+1], 'r-', lw=2, label='Center (r=0mm)')
     ax_Euler.plot(times[:idx+1], T_e_hist[:idx+1], 'b--', lw=2, label='Edge (r=150mm)')
     ax_Euler.axhline(T_set, color='gray', linestyle=':', label=f'Target {T_set:.0f}°C')
-    ax_Euler.set_title("3. Forward Euler + FDM Heating Curve")
+    ax_Euler.set_title(f"3. Heating Curve (dt={dt}s)")
     ax_Euler.set_xlabel("Time t (s)")
     ax_Euler.set_ylabel("Temperature (°C)")
     ax_Euler.set_xlim(0, times[-1])
@@ -272,15 +277,15 @@ def plot_main_6panel(idx):
     ax_Side.text(50, 560, f"Blue: PGMEA ({c_avg:.1f}%) | Red: PAG ({pag_now:.1f}%)",
                  ha='center', fontsize=8, bbox=dict(boxstyle="round,pad=0.3", fc="white", ec="#bdc3c7"))
 
-    fig.tight_layout(pad=2.0)
+    fig.tight_layout(pad=1.8)
     return fig
 
 # ---- 分頁 1：6 宮格主模擬 ----
 with tab1:
     col_t, col_btn = st.columns([4, 1])
     with col_t:
-        frame_idx = st.slider("拖曳查看任意時間點 (秒)", 0, len(times)-1, len(times)-1, format="%d",
-                              help="數值為時間步數 (每步 0.5 秒)")
+        selected_time = st.slider("拖曳查看任意時間點 (秒)", 0.0, float(t_total), float(t_total), step=float(dt))
+        frame_idx = min(int(round(selected_time / dt)), len(times) - 1)
     with col_btn:
         st.write("")
         play_btn = st.button("▶️ 自動播放動畫", use_container_width=True)
@@ -303,71 +308,84 @@ with tab1:
         plot_slot.pyplot(plot_main_6panel(idx))
 
     if play_btn:
-        # 每隔 3 步更新一次讓網頁動畫更流暢
-        for i in range(0, len(times), 3):
+        # 依 dt 自動決定動畫跳格步距，維持約 18~20 幀的流暢播放
+        anim_step = max(1, len(times) // 18)
+        for i in range(0, len(times), anim_step):
             render_step(i)
-            time.sleep(0.05)
-        render_step(len(times)-1)
+        render_step(len(times) - 1)
     else:
         render_step(frame_idx)
 
-# ---- 分頁 2：RK4 誤差驗證 ----
+# ---- 分頁 2：RK4 誤差驗證 (隨時間同步繪製) ----
 with tab2:
-    st.subheader("RK4 演算法精度驗證分析 (Numerical vs. Analytical Exact Solution)")
-    fig_rk4 = Figure(figsize=(11, 4.5))
+    st.subheader(f"RK4 演算法精度驗證分析 (目前 t = {times[frame_idx]:.1f} s | dt = {dt} s)")
+    fig_rk4 = Figure(figsize=(11, 4.5), dpi=90)
     ax1 = fig_rk4.add_subplot(1, 2, 1)
     ax2 = fig_rk4.add_subplot(1, 2, 2)
 
-    ax1.plot(times, M_ex_hist, 'k-', lw=2.5, label='Analytical Exact')
-    ax1.plot(times[::3], M_rk4_hist[::3], 'ro', markersize=5, label='RK4 Sample Points')
+    t_slice = times[:frame_idx + 1]
+    sample_stride = max(1, len(times) // 30)
+    ax1.plot(t_slice, M_ex_hist[:frame_idx + 1], 'k-', lw=2.5, label='Analytical Exact')
+    ax1.plot(times[:frame_idx + 1:sample_stride], M_rk4_hist[:frame_idx + 1:sample_stride], 'ro', markersize=5, label='RK4 Sample Points')
     ax1.set_title("PAG Survival Rate M(t): RK4 vs Exact")
     ax1.set_xlabel("Time t (s)")
     ax1.set_ylabel("Survival Rate (%)")
+    ax1.set_xlim(0, times[-1])
+    ax1.set_ylim(0, 105)
     ax1.grid(True, linestyle='--', alpha=0.6)
     ax1.legend()
 
-    err_safe = np.maximum(Err_hist, 1e-16)
-    ax2.semilogy(times, err_safe, 'b-s', markersize=3, lw=1.5)
+    err_safe = np.maximum(Err_hist[:frame_idx + 1], 1e-16)
+    ax2.semilogy(t_slice, err_safe, 'b-s', markersize=3, lw=1.5)
     ax2.set_title("RK4 Max Absolute Error |M_RK4 - M_exact|")
     ax2.set_xlabel("Time t (s)")
     ax2.set_ylabel("Absolute Error (Log Scale)")
+    ax2.set_xlim(0, times[-1])
     ax2.grid(True, which="both", linestyle='--', alpha=0.6)
 
     fig_rk4.tight_layout()
     st.pyplot(fig_rk4)
-    st.info(f"目前設定（{T_set:.0f}°C, {t_total}s）下的全局最大絕對誤差為：**`{max(Err_hist):.2e}`**")
+    st.info(f"截至目前時間（{times[frame_idx]:.1f} s，步長 `dt = {dt} s`）的最大絕對誤差為：**`{max(Err_hist[:frame_idx + 1]):.2e}`**")
 
-# ---- 分頁 3：動力學競爭分析 ----
+# ---- 分頁 3：動力學競爭分析 (隨時間同步繪製) ----
 with tab3:
-    st.subheader("反應速率動力學競爭分析：熱活化效應與濃度衰減耦合")
-    fig_kin = Figure(figsize=(12, 4.8))
+    st.subheader(f"反應速率動力學競爭分析 (目前 t = {times[frame_idx]:.1f} s | dt = {dt} s)")
+    fig_kin = Figure(figsize=(12, 4.8), dpi=90)
     ax1 = fig_kin.add_subplot(1, 2, 1)
     ax2 = fig_kin.add_subplot(1, 2, 2)
 
     C_avg_list = [np.nanmean(C) for C in C2_hist]
+    t_slice = times[:frame_idx + 1]
+
+    # 左圖：溶劑擴散動力學
     ax1_r = ax1.twinx()
-    l1, = ax1.plot(times, rate_C_hist, 'g-', lw=2.5, label='Apparent Rate D(T)·Cs (%/s)')
-    l2, = ax1_r.plot(times, C_avg_list, 'b--', lw=1.8, label='Residual Solvent Cs (%)')
+    l1, = ax1.plot(t_slice, rate_C_hist[:frame_idx + 1], 'g-', lw=2.5, label='Apparent Rate D(T)·Cs (%/s)')
+    l2, = ax1_r.plot(t_slice, C_avg_list[:frame_idx + 1], 'b--', lw=1.8, label='Residual Solvent Cs (%)')
     max_D = max(D_hist) if max(D_hist) > 0 else 1.0
-    l3, = ax1_r.plot(times, np.array(D_hist) / max_D * 100, 'r:', lw=1.8, label='Normalized D(T) (%)')
+    l3, = ax1_r.plot(t_slice, np.array(D_hist[:frame_idx + 1]) / max_D * 100, 'r:', lw=1.8, label='Normalized D(T) (%)')
 
     ax1.set_title("Solvent Diffusion Kinetics: D(T) vs Cs(t)")
     ax1.set_xlabel("Time t (s)")
     ax1.set_ylabel("Apparent Evaporation Rate (%/s)", color='g')
     ax1_r.set_ylabel("Concentration / Normalized D(T) (%)")
+    ax1.set_xlim(0, times[-1])
+    ax1_r.set_ylim(0, 105)
     ax1.grid(True, linestyle='--', alpha=0.5)
     ax1.legend(handles=[l1, l2, l3], loc='center right', fontsize=8)
 
+    # 右圖：感光劑熱解動力學
     ax2_r = ax2.twinx()
-    r1, = ax2.plot(times, rate_M_hist, 'm-', lw=2.5, label='Apparent Rate kd(T)·M (%/s)')
-    r2, = ax2_r.plot(times, PAG_hist, 'c--', lw=1.8, label='PAG Survival Rate M (%)')
+    r1, = ax2.plot(t_slice, rate_M_hist[:frame_idx + 1], 'm-', lw=2.5, label='Apparent Rate kd(T)·M (%/s)')
+    r2, = ax2_r.plot(t_slice, PAG_hist[:frame_idx + 1], 'c--', lw=1.8, label='PAG Survival Rate M (%)')
     max_kd = max(kd_hist) if max(kd_hist) > 0 else 1.0
-    r3, = ax2_r.plot(times, np.array(kd_hist) / max_kd * 100, 'r:', lw=1.8, label='Normalized kd(T) (%)')
+    r3, = ax2_r.plot(t_slice, np.array(kd_hist[:frame_idx + 1]) / max_kd * 100, 'r:', lw=1.8, label='Normalized kd(T) (%)')
 
     ax2.set_title("PAG Thermal Decomposition Kinetics: kd(T) vs M(t)")
     ax2.set_xlabel("Time t (s)")
     ax2.set_ylabel("Apparent Decomp. Rate (%/s)", color='m')
     ax2_r.set_ylabel("Survival Rate / Normalized kd(T) (%)")
+    ax2.set_xlim(0, times[-1])
+    ax2_r.set_ylim(0, 105)
     ax2.grid(True, linestyle='--', alpha=0.5)
     ax2.legend(handles=[r1, r2, r3], loc='center right', fontsize=8)
 
